@@ -47,6 +47,50 @@ def load_image(file_or_path, channel='red', return_metadata=False, preserve_16bi
             'original_dtype': str(np.asarray(im).dtype), 'projection': 'maximum' if len(planes)>1 else 'single frame'}
     return (preview, projected, meta) if return_metadata else (preview, projected)
 
+def size_palette(t):
+    """Original V3 violet → cyan → lime → yellow → red palette."""
+    stops=np.array([[155,35,255],[0,215,255],[92,255,105],[255,220,35],[255,48,58]],dtype=float)
+    x=np.clip(np.asarray(t,dtype=float),0,1)*4
+    i=np.minimum(x.astype(int),3)
+    f=(x-i)[...,None]
+    return ((1-f)*stops[i]+f*stops[i+1]).astype(np.uint8)
+
+
+def size_gradient_figure(result):
+    """Full-resolution gradient with a calibrated, logarithmic area legend."""
+    from PIL import ImageDraw, ImageFont
+    im=Image.fromarray(result['size_gradient'])
+    w,h=im.size
+    width=max(w,720)
+    font_size=max(16,round(width/65))
+    try:
+        font=ImageFont.truetype('DejaVuSans.ttf',font_size)
+        title=ImageFont.truetype('DejaVuSans.ttf',round(font_size*1.15))
+    except OSError:
+        font=ImageFont.load_default(size=font_size)
+        title=font
+    pad=round(font_size*1.3)
+    panel_h=round(font_size*6.8)
+    out=Image.new('RGB',(width,h+panel_h),'black')
+    out.paste(im,((width-w)//2,0))
+    d=ImageDraw.Draw(out)
+    lo,hi=result['gradient_area_range_px2']
+    scale=result['gradient_um_per_px']**2
+    d.text((pad,h+pad),'Bundle size gradient — projected area (µm²)',font=title,fill='white')
+    x0,x1=pad*3,width-pad*3
+    y=h+round(font_size*2.9); bh=round(font_size*.85)
+    ramp=size_palette(np.linspace(0,1,x1-x0+1))
+    out.paste(Image.fromarray(ramp[None,:,:]).resize((len(ramp),bh),Image.Resampling.NEAREST),(x0,y))
+    for j,t in enumerate(np.linspace(0,1,5)):
+        x=round(x0+t*(x1-x0)); value=scale*np.expm1(np.log1p(lo)+t*(np.log1p(hi)-np.log1p(lo)))
+        d.line((x,y+bh,x,y+bh+round(font_size*.35)),fill='white',width=1)
+        label=('≤ ' if j==0 else '≥ ' if j==4 else '')+f'{value:.3g}'
+        d.text((x,y+bh+round(font_size*.5)),label,font=font,fill='white',anchor='mt')
+    note='Log-scaled area | Red: ≥ 98th-percentile area (or upper limit) | Black: not segmented'
+    if len(result['objects'])==0: note='No segmented objects; color scale shown for reference only.'
+    d.text((pad,h+round(font_size*5.6)),note,font=font,fill='#cccccc')
+    return out
+
 def analyze(plane, rgb, um_per_px=200/242, radius=50, sigma=1.0, small_um=5.0, large_um=20.0,
             exclude_bottom=0, min_object_px=1, threshold_offset=0, exclude_rect=None):
     if large_um<=small_um: raise ValueError('Large cutoff must exceed small cutoff')
@@ -96,6 +140,15 @@ def analyze(plane, rgb, um_per_px=200/242, radius=50, sigma=1.0, small_um=5.0, l
                           'area_um2':stats[label_ids,cv2.CC_STAT_AREA]*um_per_px**2,
                           'equivalent_diameter_um':diam,'category':classes,
                           'center_x_px':centroids[label_ids,0], 'center_y_px':centroids[label_ids,1]})
+    # Restore V3's log-scaled projected-area gradient on the unchanged V7.8 mask.
+    area_px=records['area_px'].to_numpy()
+    # Fixed pixel-space lower bound; independent of physical calibration.
+    lo=1.0
+    hi=max(float(np.percentile(area_px,98)) if area_px.size else 0.0,lo+1.0)
+    norm=np.clip((np.log1p(area_px)-np.log1p(lo))/(np.log1p(hi)-np.log1p(lo)),0,1)
+    gradient_lut=np.zeros((n,3),dtype=np.uint8)
+    gradient_lut[label_ids]=size_palette(norm)
+    gradient=gradient_lut[labels]
     # Local density heatmap is a visualization; it does not change measured area fractions.
     density=cv2.GaussianBlur(selected.astype('float32'),(0,0),sigmaX=24,sigmaY=24)
     t=np.clip((density-.02)/.28,0,1)
@@ -103,5 +156,5 @@ def analyze(plane, rgb, um_per_px=200/242, radius=50, sigma=1.0, small_um=5.0, l
     colored=cv2.cvtColor(colored,cv2.COLOR_BGR2RGB)
     colored[t==0]=0;colored[~roi]=0
     return {'rgb':rgb,'corrected':corrected,'blurred':blurred,'mask':mask,'categories':class_img,
-            'heatmap':colored,'threshold':threshold,'effective_threshold':effective_threshold,'threshold_offset':threshold_offset,'densities':results,'objects':records,
+            'size_gradient':gradient,'gradient_area_range_px2':(lo,hi),'gradient_um_per_px':um_per_px,'gradient_area_range_um2':(lo*um_per_px**2,hi*um_per_px**2),'heatmap':colored,'threshold':threshold,'effective_threshold':effective_threshold,'threshold_offset':threshold_offset,'densities':results,'objects':records,
             'roi_mask':roi.astype(np.uint8)*255,'valid_pixels':valid_px,'segmented_pixels':int(np.count_nonzero(mask)),'precision_mode':'native_16bit_experimental' if native16 else 'legacy_8bit'}
