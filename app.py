@@ -96,10 +96,9 @@ if file:
         Image.fromarray(r['categories']).save(segmented_buffer,format='PNG')
         st.download_button('Download segmented image (PNG)',segmented_buffer.getvalue(),file_name=Path(file.name).stem+'_segmented_CMY.png',mime='image/png',key='download_segmented_'+image_id)
         st.subheader('Additional analysis images')
-        for start in (0,2):
-            for col,(name,im) in zip(st.columns(2),ims[start:start+2]):
-                col.image(im,caption=name,use_container_width=True)
-        st.image(r['heatmap'],caption='Local density heatmap',use_container_width=True)
+        # Display only the three supporting images; retain all six in the ZIP export.
+        for col,(name,im) in zip(st.columns(3),ims[:3]):
+            col.image(im,caption=name,use_container_width=True)
         st.caption('Class sizes are equivalent circular diameters derived from connected-component area, not directly measured nerve width.')
         summary=pd.DataFrame([{'pipeline_version':'V7.8-pilot','fluorescence_channel':channel,'image':file.name,'precision_mode':r['precision_mode'],'input_processing':metadata['input_processing'],'original_mode':metadata['original_mode'],'frames':metadata['frames'],'projection':metadata['projection'],'otsu_threshold':r['threshold'],'threshold_offset':threshold_offset,'effective_threshold':r['effective_threshold'],'background_radius_px':radius,'gaussian_sigma_px':sigma,'scale_bar_um':bar_um,'scale_bar_px':bar_px,'scale_line_xyxy':str(line),'scale_um_per_px':bar_um/bar_px,'small_max_equivalent_diameter_um':small,'large_min_equivalent_diameter_um':large,'min_object_area_px':min_area,'excluded_bottom_px':exclude,'scale_bar_rectangle_enabled':exclude_scale,'excluded_rectangle_xyxy':str(rect),'small_density_percent':r['densities']['Small'],'medium_density_percent':r['densities']['Medium'],'large_density_percent':r['densities']['Large'],'total_density_percent':r['densities']['Total'],'object_count':len(r['objects'])}])
         st.dataframe(summary,hide_index=True)
