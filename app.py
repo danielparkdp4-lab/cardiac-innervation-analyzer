@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 from PIL import Image
-from analysis import load_image, analyze
+from analysis import load_image, analyze, size_gradient_figure
 from resource_guard import preflight_image, ResourceLimitError
 from roi_editor_component import roi_editor
 import hashlib
@@ -95,6 +95,14 @@ if file:
         segmented_buffer=BytesIO()
         Image.fromarray(r['categories']).save(segmented_buffer,format='PNG')
         st.download_button('Download segmented image (PNG)',segmented_buffer.getvalue(),file_name=Path(file.name).stem+'_segmented_CMY.png',mime='image/png',key='download_segmented_'+image_id)
+        st.subheader('Bundle size gradient — calibrated projected area')
+        st.caption('Violet → cyan → lime → yellow → red represents increasing connected-component projected area (µm²), not local density. Colors use logarithmic pixel-area normalization and remain unchanged when only calibration changes. The legend converts pixel areas to µm² using the current calibration. Red saturates at the 98th percentile (or 2 pixels², whichever is larger). Colors are relative to each image; consult the numeric legend when comparing images.')
+        gradient_figure=size_gradient_figure(r)
+        st.image(gradient_figure,use_container_width=True)
+        gradient_buffer=BytesIO()
+        gradient_figure.save(gradient_buffer,format='PNG')
+        st.download_button('Download size gradient with legend (PNG)',gradient_buffer.getvalue(),file_name=Path(file.name).stem+'_size_gradient.png',mime='image/png',key='download_gradient_'+image_id)
+        del gradient_figure
         st.subheader('Additional analysis images')
         # Display only the three supporting images; retain all six in the ZIP export.
         for col,(name,im) in zip(st.columns(3),ims[:3]):
@@ -106,6 +114,8 @@ if file:
         buffer=BytesIO()
         with zipfile.ZipFile(buffer,'w',zipfile.ZIP_DEFLATED) as z:
             tiff_bytes=BytesIO();Image.fromarray(plane).save(tiff_bytes,format='TIFF');z.writestr('analysis_input_16bit.tif' if plane.dtype==np.uint16 else 'analysis_input_8bit.tif',tiff_bytes.getvalue())
+            z.writestr('size_gradient_with_legend.png',gradient_buffer.getvalue())
+            settings['size_gradient']={'metric':'projected connected-component area (µm²)','normalization':'log1p_pixel_area','lower_px2':r['gradient_area_range_px2'][0],'upper_px2':r['gradient_area_range_px2'][1],'lower_um2':r['gradient_area_range_um2'][0],'upper_um2':r['gradient_area_range_um2'][1],'upper_percentile':98}
             z.writestr('summary.csv',summary.to_csv(index=False))
             z.writestr('analysis_settings.json',json.dumps(settings,indent=2))
             z.writestr('individual_objects.csv',r['objects'].to_csv(index=False))
