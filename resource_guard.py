@@ -13,8 +13,8 @@ MAX_UPLOAD_MB = int(os.getenv('MAX_UPLOAD_MB', '80'))
 MAX_IMAGE_PIXELS = int(os.getenv('MAX_IMAGE_PIXELS', '12000000'))
 MAX_STACK_FRAMES = int(os.getenv('MAX_STACK_FRAMES', '32'))
 RESERVE_MB = int(os.getenv('MEMORY_RESERVE_MB', '160'))
-# Rolling-ball, labels, masks, previews, heatmap and ZIP serialization.
-ESTIMATED_BYTES_PER_PIXEL = int(os.getenv('ESTIMATED_BYTES_PER_PIXEL', '120'))
+# Rolling-ball, labels, masks, previews, heatmap, size gradient and ZIP serialization.
+ESTIMATED_BYTES_PER_PIXEL = int(os.getenv('ESTIMATED_BYTES_PER_PIXEL', '136'))
 
 class ResourceLimitError(ValueError):
     """Expected user-facing rejection before expensive processing."""
