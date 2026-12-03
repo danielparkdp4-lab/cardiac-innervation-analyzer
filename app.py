@@ -58,13 +58,14 @@ if file:
         if state_key not in st.session_state:
             st.session_state[state_key]={'line':[max(0,w-310),max(0,h-80),max(0,w-68),max(0,h-80)],
                                          'rect':[max(0,w-350),max(0,h-110),w,h]}
-        st.subheader('Interactive scale calibration and annotation exclusion')
+        st.subheader('Interactive scale calibration, annotation exclusion and tissue ROI')
         st.write('**Cyan line:** drag the endpoints to match the actual scale bar, or drag the middle to move it. **Orange rectangle:** drag it over the scale bar and its text; drag corners to resize. Choose the drawing mode above the image to redraw either shape.')
         st.caption('The cyan line measures pixel length; it does not remove any pixels. Only the orange rectangle is excluded, and only when the exclusion checkbox is enabled.')
+        st.caption('Choose Draw polygon ROI and click points around tissue; click the first point to close (at least three points). Undo point or Cancel outline before closing. Draw freehand ROI is also available. Clear tissue ROI restores full-image analysis subject to exclusions.')
         previous=st.session_state[state_key]
-        edited=roi_editor(rgb,previous['line'],previous['rect'],key='editor_'+image_id)
+        edited=roi_editor(rgb,previous['line'],previous['rect'],key='editor_'+image_id,polygon=previous.get('polygon',[]))
         if edited is not None and all(k in edited for k in ('line','rect')):
-            previous={'line':edited['line'],'rect':edited['rect']}
+            previous={'line':edited['line'],'rect':edited['rect'],'polygon':edited.get('polygon',[])}
             st.session_state[state_key]=previous
         line=previous['line']
         measured_px=float(np.hypot(line[2]-line[0],line[3]-line[1]))
@@ -83,7 +84,9 @@ if file:
         else:
             st.caption('Orange rectangle is a preview only; exclusion is currently OFF.')
 
-        r=analyze(plane,rgb,um_per_px=bar_um/bar_px,radius=radius,sigma=sigma,small_um=small,large_um=large,exclude_bottom=exclude,min_object_px=min_area,threshold_offset=threshold_offset,exclude_rect=rect)
+        polygon=previous.get('polygon',[]) or None
+        st.caption('Tissue ROI: '+('ACTIVE — only outlined tissue is included.' if polygon else 'OFF — full image included, subject to exclusions.'))
+        r=analyze(plane,rgb,um_per_px=bar_um/bar_px,radius=radius,sigma=sigma,small_um=small,large_um=large,exclude_bottom=exclude,min_object_px=min_area,threshold_offset=threshold_offset,exclude_rect=rect,include_polygon=polygon)
         st.info(f'Otsu threshold: {r["threshold"]:.0f}; applied threshold: {r["effective_threshold"]:.0f}. Analyzed pixels: {r["valid_pixels"]:,}.')
         cols=st.columns(4)
         for col,name in zip(cols,['Small','Medium','Large','Total']): col.metric(name+' density',f'{r["densities"][name]:.3f}%')
@@ -109,8 +112,12 @@ if file:
             col.image(im,caption=name,use_container_width=True)
         st.caption('Class sizes are equivalent circular diameters derived from connected-component area, not directly measured nerve width.')
         summary=pd.DataFrame([{'pipeline_version':'V7.8-pilot','fluorescence_channel':channel,'image':file.name,'precision_mode':r['precision_mode'],'input_processing':metadata['input_processing'],'original_mode':metadata['original_mode'],'frames':metadata['frames'],'projection':metadata['projection'],'otsu_threshold':r['threshold'],'threshold_offset':threshold_offset,'effective_threshold':r['effective_threshold'],'background_radius_px':radius,'gaussian_sigma_px':sigma,'scale_bar_um':bar_um,'scale_bar_px':bar_px,'scale_line_xyxy':str(line),'scale_um_per_px':bar_um/bar_px,'small_max_equivalent_diameter_um':small,'large_min_equivalent_diameter_um':large,'min_object_area_px':min_area,'excluded_bottom_px':exclude,'scale_bar_rectangle_enabled':exclude_scale,'excluded_rectangle_xyxy':str(rect),'small_density_percent':r['densities']['Small'],'medium_density_percent':r['densities']['Medium'],'large_density_percent':r['densities']['Large'],'total_density_percent':r['densities']['Total'],'object_count':len(r['objects'])}])
+        summary['freehand_roi_enabled']=polygon is not None
+        summary['analyzed_pixels']=r['valid_pixels']
         st.dataframe(summary,hide_index=True)
         settings={'pipeline_version':'V7.8-pilot','image':file.name,'channel':channel,'precision_mode':r['precision_mode'],'input_processing':metadata['input_processing'],'frames':metadata['frames'],'projection':metadata['projection'],'rolling_ball_radius_px':radius,'gaussian_sigma_px':sigma,'otsu_threshold':float(r['threshold']),'otsu_offset':int(threshold_offset),'applied_threshold':float(r['effective_threshold']),'scale_bar_um':bar_um,'scale_bar_px':bar_px,'scale_line_xyxy':str(line),'um_per_px':bar_um/bar_px,'small_max_equivalent_diameter_um':small,'large_min_equivalent_diameter_um':large,'min_object_area_px':min_area,'excluded_bottom_px':exclude,'scale_bar_rectangle_enabled':exclude_scale,'excluded_rectangle_xyxy':str(rect),'classification_note':'Connected-component equivalent circular diameter, not measured nerve fiber width','density_note':'Percentage of valid ROI pixels in segmented connected objects'}
+        settings['freehand_roi_polygon_xy']=polygon
+        settings['analyzed_pixels']=r['valid_pixels']
         buffer=BytesIO()
         with zipfile.ZipFile(buffer,'w',zipfile.ZIP_DEFLATED) as z:
             tiff_bytes=BytesIO();Image.fromarray(plane).save(tiff_bytes,format='TIFF');z.writestr('analysis_input_16bit.tif' if plane.dtype==np.uint16 else 'analysis_input_8bit.tif',tiff_bytes.getvalue())
