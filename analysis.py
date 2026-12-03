@@ -92,7 +92,7 @@ def size_gradient_figure(result):
     return out
 
 def analyze(plane, rgb, um_per_px=200/242, radius=50, sigma=1.0, small_um=5.0, large_um=20.0,
-            exclude_bottom=0, min_object_px=1, threshold_offset=0, exclude_rect=None):
+            exclude_bottom=0, min_object_px=1, threshold_offset=0, exclude_rect=None, include_polygon=None):
     if large_um<=small_um: raise ValueError('Large cutoff must exceed small cutoff')
     h,w=plane.shape
     # Native 16-bit experimental path: no irreversible >>8 intensity quantization.
@@ -106,6 +106,16 @@ def analyze(plane, rgb, um_per_px=200/242, radius=50, sigma=1.0, small_um=5.0, l
         corrected=subtract_imagej(plane,radius=int(radius),presmooth=True)
         blurred=cv2.GaussianBlur(corrected,(0,0),sigmaX=sigma,sigmaY=sigma)
     roi=np.ones((h,w),dtype=bool)
+    if include_polygon is not None:
+        points=np.asarray(include_polygon,dtype=float)
+        if points.ndim!=2 or points.shape[1]!=2 or not 3<=len(points)<=20000 or not np.isfinite(points).all():
+            raise ValueError('Draw a valid freehand tissue outline.')
+        if (points<0).any() or (points[:,0]>w).any() or (points[:,1]>h).any():
+            raise ValueError('Tissue outline must be inside the image.')
+        poly=np.zeros((h,w),dtype=np.uint8)
+        cv2.fillPoly(poly,[np.rint(points).astype(np.int32)],1)
+        roi &= poly.astype(bool)
+        del poly
     if exclude_bottom: roi[-int(exclude_bottom):,:]=False
     if exclude_rect is not None:
         x0,y0,x1,y1=map(int,exclude_rect)
