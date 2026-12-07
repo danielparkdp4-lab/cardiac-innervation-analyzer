@@ -10,6 +10,7 @@ from PIL import Image
 from analysis import load_image, analyze, size_gradient_figure
 from resource_guard import preflight_image, ResourceLimitError
 from roi_editor_component import roi_editor
+from auto_roi import suggest_tissue_polygon
 import hashlib
 
 st.set_page_config(page_title='Cardiac innervation | ImageJ workflow',layout='wide')
@@ -61,11 +62,35 @@ if file:
         st.subheader('Interactive scale calibration, annotation exclusion and tissue ROI')
         st.write('**Cyan line:** drag the endpoints to match the actual scale bar, or drag the middle to move it. **Orange rectangle:** drag it over the scale bar and its text; drag corners to resize. Choose the drawing mode above the image to redraw either shape.')
         st.caption('The cyan line measures pixel length; it does not remove any pixels. Only the orange rectangle is excluded, and only when the exclusion checkbox is enabled.')
-        st.caption('Choose Draw polygon ROI and click points around tissue; click the first point to close (at least three points). Undo point or Cancel outline before closing. Draw freehand ROI is also available. Clear tissue ROI restores full-image analysis subject to exclusions.')
+        st.caption('Choose Draw polygon ROI and click points around tissue; click the first point to close (at least three points). Undo point or Cancel outline before closing. Draw freehand ROI is also available. Clear tissue ROI removes the outline; turn off the tissue inclusion checkbox for full-image analysis.')
         previous=st.session_state[state_key]
-        edited=roi_editor(rgb,previous['line'],previous['rect'],key='editor_'+image_id,polygon=previous.get('polygon',[]))
+        use_roi=st.checkbox('Use tissue inclusion ROI (suggest automatically)',value=False,key='use_roi_'+image_id,help='Enable for whole tissue images; disable for zoomed-in fields. Suggestions are intensity-based, not anatomical recognition.')
+        changed=previous.get('roi_enabled',False)!=use_roi
+        regenerate=st.button('Regenerate automatic tissue outline',key='regen_'+image_id,disabled=not use_roi)
+        if use_roi and (regenerate or (changed and not previous.get('polygon'))):
+            suggested,message=suggest_tissue_polygon(rgb)
+            previous['auto_message']=message
+            if suggested:
+                previous['polygon']=suggested
+                previous['roi_source']='automatic suggestion'
+            elif not previous.get('polygon'):
+                previous['polygon']=[]
+        if changed or regenerate:
+            previous['editor_revision']=previous.get('editor_revision',0)+1
+        previous['roi_enabled']=use_roi
+        st.session_state[state_key]=previous
+        if use_roi:
+            st.warning('Automatic ROI is experimental. Inspect and adjust the green outline against the anatomical tissue boundary; fluorescence alone may miss unstained tissue or include artifacts.')
+            if previous.get('auto_message'): st.caption(previous['auto_message'])
+            st.caption('Choose Edit ROI points to drag hollow green vertices, click an edge to insert a vertex, or right-click a vertex to remove it. Polygon and freehand redraw remain available.')
+        edited=roi_editor(rgb,previous['line'],previous['rect'],key='editor_'+image_id+'_'+str(previous.get('editor_revision',0)),polygon=previous.get('polygon',[]) if use_roi else [],roi_enabled=use_roi)
         if edited is not None and all(k in edited for k in ('line','rect')):
-            previous={'line':edited['line'],'rect':edited['rect'],'polygon':edited.get('polygon',[])}
+            previous.update(line=edited['line'],rect=edited['rect'])
+            if use_roi:
+                new_polygon=edited.get('polygon',[])
+                if new_polygon!=previous.get('polygon',[]):
+                    previous['roi_source']='user edited or drawn'
+                previous['polygon']=new_polygon
             st.session_state[state_key]=previous
         line=previous['line']
         measured_px=float(np.hypot(line[2]-line[0],line[3]-line[1]))
@@ -84,7 +109,15 @@ if file:
         else:
             st.caption('Orange rectangle is a preview only; exclusion is currently OFF.')
 
-        polygon=previous.get('polygon',[]) or None
+        polygon=(previous.get('polygon',[]) or None) if use_roi else None
+        if use_roi and not polygon:
+            st.warning('Tissue ROI is enabled but no closed outline exists. Draw a polygon or freehand ROI, regenerate the suggestion, or disable tissue ROI.')
+            st.stop()
+        if polygon:
+            review_key='review_'+image_id+'_'+hashlib.sha256(json.dumps(polygon).encode()).hexdigest()[:16]
+            if not st.checkbox('I have reviewed the tissue outline and confirm it for analysis',key=review_key):
+                st.info('Confirm the tissue outline to calculate density within it.')
+                st.stop()
         st.caption('Tissue ROI: '+('ACTIVE — only outlined tissue is included.' if polygon else 'OFF — full image included, subject to exclusions.'))
         r=analyze(plane,rgb,um_per_px=bar_um/bar_px,radius=radius,sigma=sigma,small_um=small,large_um=large,exclude_bottom=exclude,min_object_px=min_area,threshold_offset=threshold_offset,exclude_rect=rect,include_polygon=polygon)
         st.info(f'Otsu threshold: {r["threshold"]:.0f}; applied threshold: {r["effective_threshold"]:.0f}. Analyzed pixels: {r["valid_pixels"]:,}.')
@@ -117,6 +150,8 @@ if file:
         st.dataframe(summary,hide_index=True)
         settings={'pipeline_version':'V7.8-pilot','image':file.name,'channel':channel,'precision_mode':r['precision_mode'],'input_processing':metadata['input_processing'],'frames':metadata['frames'],'projection':metadata['projection'],'rolling_ball_radius_px':radius,'gaussian_sigma_px':sigma,'otsu_threshold':float(r['threshold']),'otsu_offset':int(threshold_offset),'applied_threshold':float(r['effective_threshold']),'scale_bar_um':bar_um,'scale_bar_px':bar_px,'scale_line_xyxy':str(line),'um_per_px':bar_um/bar_px,'small_max_equivalent_diameter_um':small,'large_min_equivalent_diameter_um':large,'min_object_area_px':min_area,'excluded_bottom_px':exclude,'scale_bar_rectangle_enabled':exclude_scale,'excluded_rectangle_xyxy':str(rect),'classification_note':'Connected-component equivalent circular diameter, not measured nerve fiber width','density_note':'Percentage of valid ROI pixels in segmented connected objects'}
         settings['freehand_roi_polygon_xy']=polygon
+        settings['tissue_roi_source']=previous.get('roi_source','manual') if polygon else 'disabled'
+        settings['automatic_roi_method']='thumbnail intensity heuristic v1; user-reviewed' if polygon else None
         settings['analyzed_pixels']=r['valid_pixels']
         buffer=BytesIO()
         with zipfile.ZipFile(buffer,'w',zipfile.ZIP_DEFLATED) as z:
