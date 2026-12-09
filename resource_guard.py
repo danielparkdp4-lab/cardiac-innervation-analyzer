@@ -44,7 +44,18 @@ def _cgroup_remaining_bytes():
     return None
 
 
-def preflight_image(upload_bytes: bytes) -> ImageEstimate:
+MAX_PREVIEW_PIXELS = int(os.getenv('MAX_PREVIEW_PIXELS','40000000'))
+
+def check_budget(estimated, stage):
+    mb=1024*1024
+    cgroup=_cgroup_remaining_bytes()
+    available=psutil.virtual_memory().available
+    if cgroup is not None: available=min(available,cgroup)
+    if estimated>max(0,available-RESERVE_MB*mb):
+        raise ResourceLimitError(f'{stage}: estimated additional RAM {estimated/mb:.0f} MB; available {available/mb:.0f} MB, with {RESERVE_MB} MB reserved. Use a smaller crop or run locally.')
+    return available/mb
+
+def inspect_image(upload_bytes):
     mb = 1024 * 1024
     upload_mb = len(upload_bytes) / mb
     if upload_mb > MAX_UPLOAD_MB:
@@ -56,20 +67,21 @@ def preflight_image(upload_bytes: bytes) -> ImageEstimate:
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise ResourceLimitError('The image could not be read. Upload a valid TIFF, PNG, or JPEG.') from exc
     pixels = width * height
-    if pixels > MAX_IMAGE_PIXELS:
-        raise ResourceLimitError(f'Image has {pixels:,} pixels ({width} × {height}); the hosted limit is {MAX_IMAGE_PIXELS:,} pixels. Crop the tissue ROI, downsample, or run locally.')
+    if pixels > MAX_PREVIEW_PIXELS:
+        raise ResourceLimitError(f'Image has {pixels:,} pixels; preview limit is {MAX_PREVIEW_PIXELS:,}. Process locally or crop externally.')
     if frames > MAX_STACK_FRAMES:
         raise ResourceLimitError(f'Image has {frames} frames; the hosted limit is {MAX_STACK_FRAMES}. Make a maximum-intensity projection locally and upload the projection.')
-    # Estimate stack decode and projection buffers, plus analysis intermediates.
-    estimated = pixels * ESTIMATED_BYTES_PER_PIXEL + pixels * max(0, frames - 1) * 6 + len(upload_bytes) * 2
-    cgroup = _cgroup_remaining_bytes()
-    system_available = psutil.virtual_memory().available
-    available = min(system_available, cgroup) if cgroup is not None else system_available
-    budget = max(0, available - RESERVE_MB * mb)
-    if estimated > budget:
-        raise ResourceLimitError(
-            f'Not enough memory available for safe processing. Image: {width} × {height}, {frames} frame(s). '
-            f'Estimated additional memory: {estimated / mb:.0f} MB; currently available: {available / mb:.0f} MB '
-            f'(reserving {RESERVE_MB} MB for the app). Try a cropped image, a precomputed maximum-intensity projection, '
-            'or run the same pipeline locally. No analysis was performed.')
-    return ImageEstimate(width, height, frames, estimated / mb, available / mb)
+    return width,height,frames
+
+def preflight_region(width,height,frames=1,upload_size=0,source_pixels=0):
+    pixels=width*height
+    if pixels>MAX_IMAGE_PIXELS:
+        raise ResourceLimitError(f'Analysis region has {pixels:,} pixels ({width} × {height}); limit is {MAX_IMAGE_PIXELS:,}. Draw a smaller ROI, choose experimental downsampling, or run locally.')
+    # Include source decoding (Pillow may decode the entire frame even for a crop).
+    estimated=pixels*ESTIMATED_BYTES_PER_PIXEL+source_pixels*16+upload_size*2
+    available=check_budget(estimated,'Full analysis memory check')
+    return ImageEstimate(width,height,frames,estimated/1024**2,available)
+
+def preflight_image(upload_bytes: bytes) -> ImageEstimate:
+    w,h,frames=inspect_image(upload_bytes)
+    return preflight_region(w,h,frames,len(upload_bytes),w*h)

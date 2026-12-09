@@ -7,7 +7,7 @@ import cv2, numpy as np, pandas as pd
 from rolling_ball_imagej import subtract_imagej, background_imagej
 from PIL import Image, ImageSequence
 
-def load_image(file_or_path, channel='red', return_metadata=False, preserve_16bit=False):
+def load_image(file_or_path, channel='red', return_metadata=False, preserve_16bit=False, crop=None, resize=None, downsample=1):
     """Load original 8-bit RGB lab exports or original 16-bit grayscale MIPs.
 
     A 16-bit grayscale TIFF is converted by fixed unsigned 16-to-8 bit scaling
@@ -15,11 +15,16 @@ def load_image(file_or_path, channel='red', return_metadata=False, preserve_16bi
     This deliberately does NOT auto-contrast each image independently.
     """
     im = Image.open(BytesIO(file_or_path) if isinstance(file_or_path, bytes) else file_or_path)
-    planes = []
-    rgb_planes = []
+    projected = preview = None
     kinds = []
+    original_mode=im.mode
+    original_dtype=None
+    source_size=im.size
     for frame in ImageSequence.Iterator(im):
+        if frame.size!=source_size: raise ValueError('All stack frames must have the same dimensions')
+        if crop is not None: frame=frame.crop(crop)
         raw = np.asarray(frame)
+        if original_dtype is None: original_dtype=str(raw.dtype)
         if raw.ndim == 2 and np.issubdtype(raw.dtype, np.unsignedinteger) and raw.dtype.itemsize == 2:
             # Pillow returns native or big-endian unsigned 16-bit arrays.
             plane = raw.astype(np.uint16).copy() if preserve_16bit else (raw.astype(np.uint16) >> 8).astype(np.uint8)
@@ -36,15 +41,26 @@ def load_image(file_or_path, channel='red', return_metadata=False, preserve_16bi
             elif channel == 'blue': plane = rgb_frame[:, :, 2]
             else: plane = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2GRAY)
             kinds.append('RGB → ' + channel + ' channel')
-        planes.append(plane)
-        rgb_planes.append(rgb_frame)
-    if not planes: raise ValueError('No image frames found')
-    if len({p.shape for p in planes}) != 1: raise ValueError('All stack frames must have the same dimensions')
-    projected = np.maximum.reduce(planes)
-    # Preview should represent the actual projected intensities used in analysis.
-    preview = np.repeat((projected >> 8 if projected.dtype==np.uint16 else projected)[:, :, None], 3, axis=2) if kinds[0].startswith(('16-bit', '8-bit')) else np.maximum.reduce(rgb_planes)
-    meta = {'input_processing': kinds[0], 'frames': len(planes), 'original_mode': im.mode,
-            'original_dtype': str(np.asarray(im).dtype), 'projection': 'maximum' if len(planes)>1 else 'single frame'}
+        if resize is not None:
+            plane=cv2.resize(plane,resize,interpolation=cv2.INTER_AREA)
+            rgb_frame=cv2.resize(rgb_frame,resize,interpolation=cv2.INTER_AREA)
+        if downsample>1:
+            # Exact isotropic block geometry; edge replication only for partial last blocks.
+            h,w=plane.shape; ph=(-h)%downsample;pw=(-w)%downsample
+            size=((w+pw)//downsample,(h+ph)//downsample)
+            plane=cv2.resize(cv2.copyMakeBorder(plane,0,ph,0,pw,cv2.BORDER_REPLICATE),size,interpolation=cv2.INTER_AREA)
+            rgb_frame=cv2.resize(cv2.copyMakeBorder(rgb_frame,0,ph,0,pw,cv2.BORDER_REPLICATE),size,interpolation=cv2.INTER_AREA)
+        if projected is None:
+            projected=plane.copy();preview=rgb_frame.copy()
+        else:
+            if plane.shape!=projected.shape or plane.dtype!=projected.dtype:raise ValueError('Stack frames must have consistent dimensions and bit depth')
+            np.maximum(projected,plane,out=projected);np.maximum(preview,rgb_frame,out=preview)
+    if projected is None: raise ValueError('No image frames found')
+    if kinds[0].startswith(('16-bit','8-bit')):
+        preview=np.repeat((projected>>8 if projected.dtype==np.uint16 else projected).astype(np.uint8)[:,:,None],3,axis=2)
+    meta={'input_processing':kinds[0],'frames':len(kinds),'original_mode':original_mode,
+          'original_dtype':original_dtype,'projection':'maximum' if len(kinds)>1 else 'single frame'}
+    im.close()
     return (preview, projected, meta) if return_metadata else (preview, projected)
 
 def size_palette(t):
@@ -92,7 +108,7 @@ def size_gradient_figure(result):
     return out
 
 def analyze(plane, rgb, um_per_px=200/242, radius=50, sigma=1.0, small_um=5.0, large_um=20.0,
-            exclude_bottom=0, min_object_px=1, threshold_offset=0, exclude_rect=None, include_polygon=None):
+            exclude_bottom=0, min_object_px=1, threshold_offset=0, exclude_rect=None, include_polygon=None, include_heatmap=True):
     if large_um<=small_um: raise ValueError('Large cutoff must exceed small cutoff')
     h,w=plane.shape
     # Native 16-bit experimental path: no irreversible >>8 intensity quantization.
@@ -126,7 +142,8 @@ def analyze(plane, rgb, um_per_px=200/242, radius=50, sigma=1.0, small_um=5.0, l
     # Exclude annotation from threshold estimation too, not only final mask.
     valid=blurred[roi]
     otsu_input=np.clip(np.rint(valid),0,65535).astype(np.uint16) if native16 else valid.astype(np.uint8)
-    threshold,_=cv2.threshold(otsu_input.reshape(-1,1),0,65535 if native16 else 255,cv2.THRESH_BINARY+cv2.THRESH_OTSU)
+    threshold,unused_threshold_image=cv2.threshold(otsu_input.reshape(-1,1),0,65535 if native16 else 255,cv2.THRESH_BINARY+cv2.THRESH_OTSU)
+    del valid,otsu_input,unused_threshold_image
     effective_threshold=float(threshold)+float(threshold_offset)
     binary=(blurred>effective_threshold)&roi
     n, labels, stats, centroids=cv2.connectedComponentsWithStats(binary.astype('uint8'),8)
@@ -160,11 +177,14 @@ def analyze(plane, rgb, um_per_px=200/242, radius=50, sigma=1.0, small_um=5.0, l
     gradient_lut[label_ids]=size_palette(norm)
     gradient=gradient_lut[labels]
     # Local density heatmap is a visualization; it does not change measured area fractions.
-    density=cv2.GaussianBlur(selected.astype('float32'),(0,0),sigmaX=24,sigmaY=24)
-    t=np.clip((density-.02)/.28,0,1)
-    colored=cv2.applyColorMap((t*255).astype('uint8'),cv2.COLORMAP_TURBO)
-    colored=cv2.cvtColor(colored,cv2.COLOR_BGR2RGB)
-    colored[t==0]=0;colored[~roi]=0
+    del labels, stats, centroids, binary, lut, gradient_lut
+    colored=None
+    if include_heatmap:
+        density=cv2.GaussianBlur(selected.astype('float32'),(0,0),sigmaX=24,sigmaY=24)
+        t=np.clip((density-.02)/.28,0,1)
+        colored=cv2.applyColorMap((t*255).astype('uint8'),cv2.COLORMAP_TURBO)
+        colored=cv2.cvtColor(colored,cv2.COLOR_BGR2RGB)
+        colored[t==0]=0;colored[~roi]=0
     return {'rgb':rgb,'corrected':corrected,'blurred':blurred,'mask':mask,'categories':class_img,
             'size_gradient':gradient,'gradient_area_range_px2':(lo,hi),'gradient_um_per_px':um_per_px,'gradient_area_range_um2':(lo*um_per_px**2,hi*um_per_px**2),'heatmap':colored,'threshold':threshold,'effective_threshold':effective_threshold,'threshold_offset':threshold_offset,'densities':results,'objects':records,
             'roi_mask':roi.astype(np.uint8)*255,'valid_pixels':valid_px,'segmented_pixels':int(np.count_nonzero(mask)),'precision_mode':'native_16bit_experimental' if native16 else 'legacy_8bit'}
