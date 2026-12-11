@@ -8,7 +8,9 @@ import pandas as pd
 import streamlit as st
 from PIL import Image
 from analysis import load_image, analyze, size_gradient_figure
-from resource_guard import preflight_image, inspect_image, preflight_region, MAX_IMAGE_PIXELS, ResourceLimitError
+from resource_guard import (preflight_image, inspect_image, preflight_region,
+    PREVIEW_SWITCH_PIXELS, MAX_IMAGE_PIXELS, MAX_PREVIEW_PIXELS, MAX_UPLOAD_MB,
+    MAX_STACK_FRAMES, LOCAL_MODE, system_resources, resource_advice, ResourceLimitError)
 from large_image import make_preview, map_points, crop_bounds, map_region
 import math
 from roi_editor_component import roi_editor
@@ -17,6 +19,29 @@ import hashlib
 
 st.set_page_config(page_title='Cardiac innervation | ImageJ workflow',layout='wide')
 st.title('Cardiac innervation quantification — V7.8 (pilot)')
+if LOCAL_MODE:
+    st.success('Local edition — image processing runs on this computer. No cloud analysis is used.')
+    with st.expander('Local system resources', expanded=True):
+        resources = system_resources()
+        cols = st.columns(4)
+        cols[0].metric('Installed RAM', f"{resources['installed_gib']:.1f} GiB")
+        cols[1].metric('Available RAM', f"{resources['available_gib']:.1f} GiB")
+        cols[2].metric('Additional RAM budget', f"{resources['budget_gib']:.1f} GiB")
+        cols[3].metric('Logical CPU cores', str(resources['logical_cpus'] or 'Unknown'))
+        st.caption(f'Local hard ceilings: {MAX_PREVIEW_PIXELS/1e6:g} MP preview, {MAX_IMAGE_PIXELS/1e6:g} MP analysis grid, {MAX_UPLOAD_MB} MiB upload, {MAX_STACK_FRAMES} frames. Actual capacity is checked again before decoding and analysis; it may be lower. Large stacks still need a precomputed MIP.')
+        st.caption('The memory estimate reserves at least 1 GiB by default and allows at most 70% of currently available RAM. Estimates do not guarantee successful completion.')
+else:
+    with st.expander('Need to analyze larger images? Download the local edition', expanded=True):
+        st.write('Use your own computer’s RAM and CPU with the same analysis engine, calibration, ROI editor and outputs. No cloud hosting subscription is required.')
+        try:
+            from local_package import build_local_zip, PACKAGE_NAME
+            package_bytes = build_local_zip()
+        except (ImportError, OSError):
+            st.info('The maintainer has not uploaded all local-edition files yet. Ask the lab for the current release.')
+        else:
+            st.download_button('Download local edition (Windows / macOS / Linux)', package_bytes, file_name=PACKAGE_NAME, mime='application/zip', key='local_edition_download')
+            st.caption('Install 64-bit Python 3.12 once, extract the ZIP, and use the launcher for your OS. See LOCAL_SETUP.md in the package. Internet is needed for the first dependency installation.')
+        st.caption('The hosted app keeps its original safety limits. The local edition has separate, hardware-aware checks.')
 st.caption('Max projection → ImageJ-aligned rolling-ball subtraction → Gaussian σ=1 px → Otsu (dark background) → area fractions')
 st.info('RGB lab TIFFs: extracts the chosen fluorescence channel as a reproducible 8-bit grayscale analysis image. Original 16-bit MIPs: fixed value // 256 conversion. RGB exports cannot be converted back into the original 16-bit MIP; no artificial image shift or density correction is applied.')
 with st.sidebar:
@@ -40,7 +65,7 @@ if file:
     try:
         upload_bytes=file.getvalue()
         original_w,original_h,frames=inspect_image(upload_bytes)
-        large_input=original_w*original_h>MAX_IMAGE_PIXELS
+        large_input=original_w*original_h>PREVIEW_SWITCH_PIXELS
         native=precision_mode=='Experimental native 16-bit'
         if large_input:
             if frames!=1: raise ResourceLimitError('Large stacks require a precomputed maximum-intensity projection. Upload the original-resolution MIP.')
@@ -167,6 +192,7 @@ if file:
             run_key=hashlib.sha256(repr((image_id,bounds,original_polygon,original_rect,line,bar_um,exclude,factor,channel,native,radius,sigma,small,large,min_area,threshold_offset,include_heatmap)).encode()).hexdigest()[:24]
             if not st.checkbox('Run analysis with these settings',key='run_'+run_key):st.stop()
             del plane,rgb
+            if 'channel_previews' in locals(): del channel_previews
             rgb,plane,metadata=load_image(upload_bytes,channel,True,native,crop=bounds,downsample=factor)
         r=analyze(plane,rgb,um_per_px=analysis_cal,radius=analysis_radius,sigma=analysis_sigma,small_um=small,large_um=large,exclude_bottom=analysis_exclude,min_object_px=analysis_min_area,threshold_offset=threshold_offset,exclude_rect=rect,include_polygon=polygon,include_heatmap=include_heatmap)
         if large_input: st.caption('Output images and object centroids are in processing-region coordinates. Original crop origin and calibration are in the exported settings.')
@@ -199,6 +225,7 @@ if file:
             col.image((im>>8).astype(np.uint8) if im.dtype==np.uint16 else im,caption=name,use_container_width=True)
         st.caption('Class sizes are equivalent circular diameters derived from connected-component area, not directly measured nerve width.')
         summary=pd.DataFrame([{'pipeline_version':'V7.8-pilot','fluorescence_channel':channel,'image':file.name,'precision_mode':r['precision_mode'],'input_processing':metadata['input_processing'],'original_mode':metadata['original_mode'],'frames':metadata['frames'],'projection':metadata['projection'],'otsu_threshold':r['threshold'],'threshold_offset':threshold_offset,'effective_threshold':r['effective_threshold'],'background_radius_px':radius,'gaussian_sigma_px':sigma,'scale_bar_um':bar_um,'scale_bar_px':bar_px,'scale_line_xyxy':str(line),'scale_um_per_px':bar_um/bar_px,'small_max_equivalent_diameter_um':small,'large_min_equivalent_diameter_um':large,'min_object_area_px':min_area,'excluded_bottom_px':exclude,'scale_bar_rectangle_enabled':exclude_scale,'excluded_rectangle_xyxy':str(rect),'small_density_percent':r['densities']['Small'],'medium_density_percent':r['densities']['Medium'],'large_density_percent':r['densities']['Large'],'total_density_percent':r['densities']['Total'],'object_count':len(r['objects'])}])
+        summary['execution_mode']='local' if LOCAL_MODE else 'hosted'
         summary['freehand_roi_enabled']=polygon is not None
         summary['analyzed_pixels']=r['valid_pixels']
         geometry={'original_width':original_w,'original_height':original_h,'crop_xyxy':list(bounds),'downsample_factor':factor,'analysis_width':aw,'analysis_height':ah,'analysis_um_per_px':analysis_cal,'original_roi_polygon_xy':original_polygon,'original_exclusion_rectangle_xyxy':original_rect,'analysis_radius_px':analysis_radius,'analysis_sigma_px':analysis_sigma,'analysis_min_object_px':analysis_min_area,'analysis_excluded_bottom_px':analysis_exclude,'heatmap_included':include_heatmap,'centroid_coordinate_note':'Original coordinates = crop origin + downsample factor × analysis coordinates (approximate for downsampled blocks).','processing_note':'Experimental downsampling' if factor>1 else 'Full-resolution crop; filter equivalence not yet validated' if bounds!=(0,0,original_w,original_h) else 'Full image, original resolution'}
@@ -208,6 +235,7 @@ if file:
         summary['analysis_excluded_rectangle_xyxy']=str(rect)
         st.dataframe(summary,hide_index=True)
         settings={'pipeline_version':'V7.8-pilot','image':file.name,'channel':channel,'precision_mode':r['precision_mode'],'input_processing':metadata['input_processing'],'frames':metadata['frames'],'projection':metadata['projection'],'rolling_ball_radius_px':radius,'gaussian_sigma_px':sigma,'otsu_threshold':float(r['threshold']),'otsu_offset':int(threshold_offset),'applied_threshold':float(r['effective_threshold']),'scale_bar_um':bar_um,'scale_bar_px':bar_px,'scale_line_xyxy':str(line),'um_per_px':bar_um/bar_px,'small_max_equivalent_diameter_um':small,'large_min_equivalent_diameter_um':large,'min_object_area_px':min_area,'excluded_bottom_px':exclude,'scale_bar_rectangle_enabled':exclude_scale,'excluded_rectangle_xyxy':str(rect),'classification_note':'Connected-component equivalent circular diameter, not measured nerve fiber width','density_note':'Percentage of valid ROI pixels in segmented connected objects'}
+        settings['execution_mode']='local' if LOCAL_MODE else 'hosted'
         settings['excluded_rectangle_xyxy']=str(original_rect)
         settings['analysis_excluded_rectangle_xyxy']=rect
         settings.update(geometry)
@@ -227,10 +255,10 @@ if file:
                 b=BytesIO();Image.fromarray(im).save(b,format='PNG');z.writestr(name.lower().replace(' ','_').replace('/','_')+'.png',b.getvalue())
         st.download_button('Download results ZIP',buffer.getvalue(),file_name='imagej_style_innervation_results.zip',mime='application/zip')
     except ResourceLimitError as e:
-        st.error(f'Image cannot be processed safely on this server: {e}')
-        st.info('Your file was not analyzed. Use a smaller image or run the app locally with suitable memory and configured pixel limits. Large stacks must be projected first.')
+        st.error(f'Image cannot be processed safely in this edition: {e}')
+        st.info('Your file was not analyzed. '+resource_advice()+' Large stacks must be projected first.')
     except MemoryError:
-        st.error('The server ran out of memory while processing this image. Try a smaller image or run locally.')
+        st.error('The application ran out of memory while processing this image. '+resource_advice())
     except Exception as e:
         st.error('Analysis failed. Please verify the image and settings, or contact the app maintainer.')
         with st.expander('Technical error details'):
